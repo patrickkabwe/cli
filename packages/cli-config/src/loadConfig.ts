@@ -10,10 +10,13 @@ import {
 import {
   findProjectRoot,
   version,
-  resolveNodeModuleDir,
+  CLIError,
   UnknownProjectError,
 } from '@react-native-community/cli-tools';
-import findDependencies from './findDependencies';
+import findDependencies, {
+  ResolvedDependency,
+  dependencyChain,
+} from './findDependencies';
 import resolveReactNativePath from './resolveReactNativePath';
 import {
   readConfigFromDisk,
@@ -51,7 +54,7 @@ function getDependencyConfig(
         {} as Config['platforms'],
       ),
     },
-    userConfig.dependencies[dependencyName] || {},
+    {...userConfig.dependencies[dependencyName], root},
   ) as DependencyConfig;
 }
 
@@ -83,6 +86,100 @@ const removeDuplicateCommands = <T extends boolean>(commands: Command<T>[]) => {
 
   return Array.from(uniqueCommandsMap.values());
 };
+
+type LoadedDependency = {
+  resolution: ResolvedDependency;
+  config: UserDependencyConfig;
+};
+
+/** Shares config assembly and native conflict checks between both loaders. */
+function assembleConfig(
+  initialConfig: Config,
+  userConfig: UserConfig,
+  dependencies: LoadedDependency[],
+  selectedPlatform: string | undefined,
+): Config {
+  const packages: Map<string, LoadedDependency[]> = new Map();
+  const names: Set<string> = new Set();
+  const dependencyConfigs: Config['dependencies'] = assign(
+    {},
+    initialConfig.dependencies,
+  ) as Config['dependencies'];
+  let commands: Config['commands'] = initialConfig.commands;
+  let platforms: Config['platforms'] = initialConfig.platforms;
+  let healthChecks: Config['healthChecks'] = initialConfig.healthChecks;
+
+  for (const dependency of dependencies) {
+    const {resolution, config} = dependency;
+    const {name, root, packageName} = resolution;
+    const installations: LoadedDependency[] = packages.get(packageName) || [];
+    installations.push(dependency);
+    packages.set(packageName, installations);
+    if (names.has(name)) {
+      continue;
+    }
+    names.add(name);
+    Object.defineProperty(dependencyConfigs, name, {
+      enumerable: true,
+      configurable: true,
+      get: (): DependencyConfig =>
+        getDependencyConfig(root, name, finalConfig, config, userConfig),
+    });
+    if (resolution.request.parent === null) {
+      commands = removeDuplicateCommands([...config.commands, ...commands]);
+      platforms = {
+        ...platforms,
+        ...(selectedPlatform && config.platforms[selectedPlatform]
+          ? {[selectedPlatform]: config.platforms[selectedPlatform]}
+          : !selectedPlatform
+          ? config.platforms
+          : undefined),
+      };
+      healthChecks = [...healthChecks, ...config.healthChecks];
+    }
+  }
+
+  const finalConfig: Config = assign({}, initialConfig, {
+    dependencies: dependencyConfigs,
+    commands,
+    platforms,
+    healthChecks,
+  }) as Config;
+
+  for (const [name, installations] of packages) {
+    if (installations.length < 2) {
+      continue;
+    }
+    const native: boolean =
+      name === 'react-native' ||
+      installations.some(({resolution, config}) => {
+        const dependency: DependencyConfig = getDependencyConfig(
+          resolution.root,
+          resolution.name,
+          finalConfig,
+          config,
+          userConfig,
+        );
+        return Object.values(dependency.platforms).some(Boolean);
+      });
+    if (native) {
+      const details: string = installations
+        .map(
+          ({resolution}) =>
+            `${resolution.version || 'unknown version'} at ${
+              resolution.root
+            } (${dependencyChain(resolution.request)})`,
+        )
+        .join('; ');
+      throw new CLIError(
+        `Multiple installations of native dependency ${name}: ${details}. ` +
+          'Align dependency versions using your package manager overrides or resolutions and reinstall. ' +
+          'JavaScript and native code must resolve to the same installation.',
+      );
+    }
+  }
+  return finalConfig;
+}
 
 /**
  * Loads CLI configuration
@@ -132,51 +229,21 @@ export default function loadConfig({
     },
   };
 
-  const finalConfig = Array.from(
-    new Set([
-      ...Object.keys(userConfig.dependencies),
-      ...findDependencies(projectRoot),
-    ]),
-  ).reduce((acc: Config, dependencyName) => {
-    const localDependencyRoot =
-      userConfig.dependencies[dependencyName] &&
-      userConfig.dependencies[dependencyName].root;
-    try {
-      let root =
-        localDependencyRoot ||
-        resolveNodeModuleDir(projectRoot, dependencyName);
-      let config = readDependencyConfigFromDisk(root, dependencyName);
-
-      return assign({}, acc, {
-        dependencies: assign({}, acc.dependencies, {
-          get [dependencyName](): DependencyConfig {
-            return getDependencyConfig(
-              root,
-              dependencyName,
-              finalConfig,
-              config,
-              userConfig,
-            );
-          },
-        }),
-        commands: removeDuplicateCommands([
-          ...config.commands,
-          ...acc.commands,
-        ]),
-        platforms: {
-          ...acc.platforms,
-          ...(selectedPlatform && config.platforms[selectedPlatform]
-            ? {[selectedPlatform]: config.platforms[selectedPlatform]}
-            : !selectedPlatform
-            ? config.platforms
-            : undefined),
-        },
-        healthChecks: [...acc.healthChecks, ...config.healthChecks],
-      }) as Config;
-    } catch {
-      return acc;
-    }
-  }, initialConfig);
+  const dependencies: LoadedDependency[] = findDependencies(
+    projectRoot,
+    userConfig.dependencies,
+  ).map(
+    (resolution): LoadedDependency => ({
+      resolution,
+      config: readDependencyConfigFromDisk(resolution.root, resolution.name),
+    }),
+  );
+  const finalConfig: Config = assembleConfig(
+    initialConfig,
+    userConfig,
+    dependencies,
+    selectedPlatform,
+  );
 
   return finalConfig;
 }
@@ -230,55 +297,25 @@ export async function loadConfigAsync({
     },
   };
 
-  const finalConfig = await Array.from(
-    new Set([
-      ...Object.keys(userConfig.dependencies),
-      ...findDependencies(projectRoot),
-    ]),
-  ).reduce(async (accPromise: Promise<Config>, dependencyName) => {
-    const acc = await accPromise;
-    const localDependencyRoot =
-      userConfig.dependencies[dependencyName] &&
-      userConfig.dependencies[dependencyName].root;
-    try {
-      let root =
-        localDependencyRoot ||
-        resolveNodeModuleDir(projectRoot, dependencyName);
-      let config = await readDependencyConfigFromDiskAsync(
-        root,
-        dependencyName,
-      );
-
-      return assign({}, acc, {
-        dependencies: assign({}, acc.dependencies, {
-          get [dependencyName](): DependencyConfig {
-            return getDependencyConfig(
-              root,
-              dependencyName,
-              finalConfig,
-              config,
-              userConfig,
-            );
-          },
-        }),
-        commands: removeDuplicateCommands([
-          ...config.commands,
-          ...acc.commands,
-        ]),
-        platforms: {
-          ...acc.platforms,
-          ...(selectedPlatform && config.platforms[selectedPlatform]
-            ? {[selectedPlatform]: config.platforms[selectedPlatform]}
-            : !selectedPlatform
-            ? config.platforms
-            : undefined),
-        },
-        healthChecks: [...acc.healthChecks, ...config.healthChecks],
-      }) as Config;
-    } catch {
-      return acc;
-    }
-  }, Promise.resolve(initialConfig));
+  const dependencies: LoadedDependency[] = [];
+  for (const resolution of findDependencies(
+    projectRoot,
+    userConfig.dependencies,
+  )) {
+    dependencies.push({
+      resolution,
+      config: await readDependencyConfigFromDiskAsync(
+        resolution.root,
+        resolution.name,
+      ),
+    });
+  }
+  const finalConfig: Config = assembleConfig(
+    initialConfig,
+    userConfig,
+    dependencies,
+    selectedPlatform,
+  );
 
   return finalConfig;
 }
